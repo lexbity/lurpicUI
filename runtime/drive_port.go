@@ -32,11 +32,9 @@ type drivePort struct {
 	hub *drive.StreamHub
 
 	// inbox is the bounded MPSC queue with ONE synchronization protocol:
-	// append and claim-and-clear both happen under mu; nonEmpty is an
-	// atomic idle fast path so a zero-client frame pays one atomic load.
+	// append, wake publication, and claim-and-clear all happen under inboxMu.
 	inboxMu   sync.Mutex
 	inbox     []drive.Command
-	nonEmpty  atomic.Bool
 	inboxFull atomic.Uint64 // cumulative explicit overload events
 
 	// epoch is the last submitted frame number (decimal via Observe).
@@ -54,9 +52,8 @@ type drivePort struct {
 	// controlMu guards the coalesced control signals observed at the start
 	// of each runtime turn — a full ordinary inbox can never suppress a
 	// disconnect or server-stop wake.
-	controlMu     sync.Mutex
-	controlKeys   map[controlKey]int
-	controlWanted atomic.Bool
+	controlMu   sync.Mutex
+	controlKeys map[controlKey]int
 
 	// frameTokens are explicit frame-control work admitted at a sealed cut.
 	// The top-level scheduler consumes them; handlers never enter runFrame.
@@ -119,12 +116,13 @@ func (p *drivePort) Submit(cmd drive.Command) error {
 		return ErrInboxFull
 	}
 	p.inbox = append(p.inbox, cmd)
-	p.inboxMu.Unlock()
-	p.nonEmpty.Store(true)
+	// Publish the wake token under inboxMu so claim cannot observe an empty
+	// inbox after a concurrent append and before its wake is consumed.
 	select {
 	case p.wake <- struct{}{}:
 	default:
 	}
+	p.inboxMu.Unlock()
 	return nil
 }
 
@@ -135,12 +133,11 @@ func (p *drivePort) SignalControl(sig drive.ControlSignal) {
 	p.controlMu.Lock()
 	key := controlKey{session: sig.Session, generation: sig.Generation}
 	p.controlKeys[key]++
-	p.controlMu.Unlock()
-	p.controlWanted.Store(true)
 	select {
 	case p.wake <- struct{}{}:
 	default:
 	}
+	p.controlMu.Unlock()
 }
 
 // Observe implements drive.RuntimePort: the immutable published protocol
@@ -257,14 +254,10 @@ func (rt *Runtime) DriveStats() *drive.Stats {
 // Exactly once: a command appears in exactly one claimed batch because
 // append and clear share the mutex; a claimed batch is never re-queued.
 func (p *drivePort) claim() []drive.Command {
-	if !p.nonEmpty.Load() {
-		return nil
-	}
 	p.inboxMu.Lock()
+	defer p.inboxMu.Unlock()
 	cmds := p.inbox
 	p.inbox = nil
-	p.inboxMu.Unlock()
-	p.nonEmpty.Store(false)
 	return cmds
 }
 
@@ -272,14 +265,14 @@ func (p *drivePort) claim() []drive.Command {
 // work of the turn: lost generations fence their accepted work before
 // another atom is selected.
 func (p *drivePort) serviceControl() {
-	if !p.controlWanted.Load() {
+	p.controlMu.Lock()
+	if len(p.controlKeys) == 0 {
+		p.controlMu.Unlock()
 		return
 	}
-	p.controlMu.Lock()
 	keys := p.controlKeys
 	p.controlKeys = make(map[controlKey]int)
 	p.controlMu.Unlock()
-	p.controlWanted.Store(false)
 	for key := range keys {
 		p.fenceGeneration(key.session, key.generation)
 	}

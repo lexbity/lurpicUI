@@ -692,27 +692,23 @@ func queryDeviceGeneration(backend render.Backend) (generation uint64, ok bool, 
 }
 
 func (rt *renderThread) publishCompletion(handoff frameHandoff, completion RenderCompletion) {
-	if handoff.doneCh != nil {
-		handoff.doneCh <- completion
-		close(handoff.doneCh)
-		if handoff.reserved {
-			if handoff.cleanup {
-				rt.pipeline.ReleaseCleanupFrameReservation()
-			} else {
-				rt.pipeline.ReleaseFrameReservation()
-			}
-		}
-		return
-	}
-	if handoff.async {
-		rt.pipeline.completedCh <- completion
-	}
+	// Return the credit before publishing the completion: a consumer that
+	// observes a completion must be able to reserve the next frame immediately
+	// without racing the render thread's credit release.
 	if handoff.reserved {
 		if handoff.cleanup {
 			rt.pipeline.ReleaseCleanupFrameReservation()
 		} else {
 			rt.pipeline.ReleaseFrameReservation()
 		}
+	}
+	if handoff.doneCh != nil {
+		handoff.doneCh <- completion
+		close(handoff.doneCh)
+		return
+	}
+	if handoff.async {
+		rt.pipeline.completedCh <- completion
 	}
 }
 

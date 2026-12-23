@@ -1,7 +1,6 @@
 package job
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -220,17 +219,59 @@ type queuedJob struct {
 	execute     func() DrainedResult
 }
 
+// jobQueue is a bounded FIFO of queued jobs guarded by Pool.mu. Keeping the
+// queues under the same lock as the pause state makes Pause and dequeue atomic:
+// a worker that was already waiting for work cannot consume a job admitted
+// after Pause returned.
+type jobQueue struct {
+	items    []queuedJob
+	head     int
+	capacity int
+}
+
+func newJobQueue(capacity int) jobQueue {
+	return jobQueue{capacity: capacity}
+}
+
+func (q *jobQueue) len() int { return len(q.items) - q.head }
+
+func (q *jobQueue) tryPush(job queuedJob) bool {
+	if q.len() >= q.capacity {
+		return false
+	}
+	// Amortized compaction keeps the backing slice bounded by ~2*capacity
+	// even when at least one job always remains queued (head never reaches len).
+	if q.head > 0 && q.head*2 >= len(q.items) {
+		n := copy(q.items, q.items[q.head:])
+		clear(q.items[n:])
+		q.items = q.items[:n]
+		q.head = 0
+	}
+	q.items = append(q.items, job)
+	return true
+}
+
+func (q *jobQueue) pop() queuedJob {
+	job := q.items[q.head]
+	q.items[q.head] = queuedJob{}
+	q.head++
+	if q.head == len(q.items) {
+		q.items = q.items[:0]
+		q.head = 0
+	}
+	return job
+}
+
 // Pool manages a bounded worker goroutine set and job queues.
 type Pool struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	interactive chan queuedJob
-	background  chan queuedJob
-	results     chan DrainedResult
-	shutdown    chan struct{}
+	results  chan DrainedResult
+	shutdown chan struct{}
 
 	mu              sync.Mutex
+	workCond        *sync.Cond
+	interactive     jobQueue
+	background      jobQueue
+	paused          bool
 	active          map[JobID]*CancelToken
 	nextSequence    uint64
 	pendingSequence map[uint64]bool // false until its result is in results; removed by Drain
@@ -266,10 +307,6 @@ type Pool struct {
 	// declaration validation failures and capacity refusals.
 	admissionRefusals int64
 
-	pauseMu   sync.Mutex
-	pauseCond *sync.Cond
-	paused    bool
-
 	wg sync.WaitGroup
 }
 
@@ -283,8 +320,9 @@ func (p *Pool) Pending() int {
 	}
 	p.mu.Lock()
 	active := len(p.active)
+	queued := p.interactive.len() + p.background.len()
 	p.mu.Unlock()
-	return active + len(p.interactive) + len(p.background) + len(p.results)
+	return active + queued + len(p.results)
 }
 
 // PoolDiagnostics is the pool's observed fault accounting. Counters are
@@ -359,22 +397,17 @@ func (p *Pool) FrontierWake() <-chan struct{} {
 
 // Pause stops workers from pulling new jobs until Resume is called.
 func (p *Pool) Pause() {
-	p.pauseMu.Lock()
+	p.mu.Lock()
 	p.paused = true
-	if p.pauseCond != nil {
-		p.pauseCond.Broadcast()
-	}
-	p.pauseMu.Unlock()
+	p.mu.Unlock()
 }
 
 // Resume allows workers to pull jobs again.
 func (p *Pool) Resume() {
-	p.pauseMu.Lock()
+	p.mu.Lock()
 	p.paused = false
-	if p.pauseCond != nil {
-		p.pauseCond.Broadcast()
-	}
-	p.pauseMu.Unlock()
+	p.workCond.Broadcast()
+	p.mu.Unlock()
 }
 
 // NewPool creates a pool with workerCount workers.
@@ -405,12 +438,9 @@ func NewPoolWithConfig(config PoolConfig) *Pool {
 		config.MaxTotalRecords = config.WorkerCount * 4
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
-		ctx:                   ctx,
-		cancel:                cancel,
-		interactive:           make(chan queuedJob, config.MaxWaitingInteractive),
-		background:            make(chan queuedJob, config.MaxWaitingInteractive),
+		interactive:           newJobQueue(config.MaxWaitingInteractive),
+		background:            newJobQueue(config.MaxWaitingInteractive),
 		results:               make(chan DrainedResult, config.MaxTotalRecords),
 		shutdown:              make(chan struct{}),
 		active:                make(map[JobID]*CancelToken),
@@ -425,7 +455,7 @@ func NewPoolWithConfig(config PoolConfig) *Pool {
 		maxTotalRecords:       config.MaxTotalRecords,
 		jobReservations:       make(map[JobID]*membudget.Reservation, config.MaxTotalRecords),
 	}
-	p.pauseCond = sync.NewCond(&p.pauseMu)
+	p.workCond = sync.NewCond(&p.mu)
 	for i := 0; i < config.WorkerCount; i++ {
 		p.wg.Add(1)
 		go p.worker()
@@ -495,6 +525,7 @@ func ScheduleGuarded[I, O any](p *Pool, job Job[I, O], commitAllowed func() bool
 	}
 
 	cancelToken := &CancelToken{}
+	snap := job.Snapshot
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -508,7 +539,7 @@ func ScheduleGuarded[I, O any](p *Pool, job Job[I, O], commitAllowed func() bool
 		return errors.New("job: pool closed")
 	}
 
-	// Check total records limit (atomic).
+	// Check total records limit.
 	currentRecords := atomic.AddInt64(&p.pendingRecords, 1)
 	if currentRecords > int64(p.maxTotalRecords) {
 		atomic.AddInt64(&p.pendingRecords, -1)
@@ -561,9 +592,7 @@ func ScheduleGuarded[I, O any](p *Pool, job Job[I, O], commitAllowed func() bool
 	}
 	sequence := p.nextSequence
 	p.pendingSequence[sequence] = false
-	p.mu.Unlock()
 
-	snap := job.Snapshot
 	q := queuedJob{
 		jobID:       job.ID,
 		sequence:    sequence,
@@ -598,57 +627,40 @@ func ScheduleGuarded[I, O any](p *Pool, job Job[I, O], commitAllowed func() bool
 		return res
 	}
 
-	// Nonblocking admission: try to send to the appropriate queue.
-	// Per D8.2: admission uses try-send with immediate refusal.
-	switch job.Priority {
-	case PriorityInteractive:
-		select {
-		case p.interactive <- q:
-			return nil
-		default:
-			// Decrement the pending records counter since we didn't queue.
-			atomic.AddInt64(&p.pendingRecords, -1)
-			// Release reservation.
-			if reservation != nil {
-				if err := reservation.Cancel(); err != nil {
-					// Log reservation cleanup error in debug builds
-					// Per D8: terminal errors are diagnosed, not silently discarded
-				}
-			}
-			p.mu.Lock()
-			delete(p.active, job.ID)
-			delete(p.jobReservations, job.ID)
-			p.mu.Unlock()
-			atomic.AddInt64(&p.admissionRefusals, 1)
-			return ErrAdmissionRefused{
-				Queue:  "interactive",
-				Reason: fmt.Errorf("interactive queue full (%d/%d)", len(p.interactive), p.maxWaitingInteractive),
-			}
+	// Nonblocking admission: try to push onto the appropriate queue while
+	// holding p.mu, so a worker cannot dequeue before the bookkeeping above
+	// is complete and admission cannot race with Pause.
+	// Per D8.2: admission uses try-push with immediate refusal.
+	queueName := "interactive"
+	queue := &p.interactive
+	if job.Priority != PriorityInteractive {
+		queueName = "background"
+		queue = &p.background
+	}
+	if queue.tryPush(q) {
+		p.workCond.Signal()
+		p.mu.Unlock()
+		return nil
+	}
+	// Undo the admission bookkeeping atomically with the failed try-push.
+	atomic.AddInt64(&p.pendingRecords, -1)
+	delete(p.active, job.ID)
+	if p.jobReservations[job.ID] == reservation {
+		delete(p.jobReservations, job.ID)
+	}
+	delete(p.pendingSequence, sequence)
+	queued := queue.len()
+	p.mu.Unlock()
+	if reservation != nil {
+		if err := reservation.Cancel(); err != nil {
+			// Log reservation cleanup error in debug builds
+			// Per D8: terminal errors are diagnosed, not silently discarded
 		}
-	default:
-		select {
-		case p.background <- q:
-			return nil
-		default:
-			// Decrement the pending records counter since we didn't queue.
-			atomic.AddInt64(&p.pendingRecords, -1)
-			// Release reservation.
-			if reservation != nil {
-				if err := reservation.Cancel(); err != nil {
-					// Log reservation cleanup error in debug builds
-					// Per D8: terminal errors are diagnosed, not silently discarded
-				}
-			}
-			p.mu.Lock()
-			delete(p.active, job.ID)
-			delete(p.jobReservations, job.ID)
-			p.mu.Unlock()
-			atomic.AddInt64(&p.admissionRefusals, 1)
-			return ErrAdmissionRefused{
-				Queue:  "background",
-				Reason: fmt.Errorf("background queue full (%d/%d)", len(p.background), p.maxWaitingInteractive),
-			}
-		}
+	}
+	atomic.AddInt64(&p.admissionRefusals, 1)
+	return ErrAdmissionRefused{
+		Queue:  queueName,
+		Reason: fmt.Errorf("%s queue full (%d/%d)", queueName, queued, p.maxWaitingInteractive),
 	}
 }
 
@@ -790,15 +802,12 @@ func (p *Pool) Shutdown() {
 	}
 	p.mu.Unlock()
 
-	p.pauseMu.Lock()
+	p.mu.Lock()
 	p.paused = false
-	if p.pauseCond != nil {
-		p.pauseCond.Broadcast()
-	}
-	p.pauseMu.Unlock()
-
-	p.cancel()
 	close(p.shutdown)
+	p.workCond.Broadcast()
+	p.mu.Unlock()
+
 	p.wg.Wait()
 
 	// Now drain any remaining results and clean up reservations.
@@ -855,6 +864,30 @@ drainDone:
 	}
 }
 
+// dequeue waits under p.mu for an unpaused pool with queued work, then pops
+// the highest-priority job. Closing p.shutdown wakes every waiting worker.
+func (p *Pool) dequeue() (queuedJob, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.paused || (p.interactive.len() == 0 && p.background.len() == 0) {
+		select {
+		case <-p.shutdown:
+			return queuedJob{}, false
+		default:
+		}
+		p.workCond.Wait()
+	}
+	select {
+	case <-p.shutdown:
+		return queuedJob{}, false
+	default:
+	}
+	if p.interactive.len() > 0 {
+		return p.interactive.pop(), true
+	}
+	return p.background.pop(), true
+}
+
 func (p *Pool) worker() {
 	defer func() {
 		p.wg.Done()
@@ -864,33 +897,11 @@ func (p *Pool) worker() {
 		}
 	}()
 	for {
-		p.pauseMu.Lock()
-		for p.paused {
-			p.pauseCond.Wait()
-		}
-		p.pauseMu.Unlock()
-
-		select {
-		case <-p.shutdown:
+		job, ok := p.dequeue()
+		if !ok {
 			return
-		default:
 		}
-
-		select {
-		case job := <-p.interactive:
-			p.execute(job)
-		default:
-			select {
-			case job := <-p.interactive:
-				p.execute(job)
-			case job := <-p.background:
-				p.execute(job)
-			case <-p.shutdown:
-				return
-			case <-p.ctx.Done():
-				return
-			}
-		}
+		p.execute(job)
 	}
 }
 

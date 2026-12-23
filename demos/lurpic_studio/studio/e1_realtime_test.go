@@ -292,10 +292,18 @@ func TestRealtime_tickRoleStreamsChart(t *testing.T) {
 	// phase-1 hook re-arms the role, tickFacets runs it with the delta, and a
 	// row lands — the exact path the real app uses.
 	h.SetFramePeriod(2 * DefaultFeedCadence)
-	h.RunUntilEventually(func() bool { return e.appState.Rows.Len() == before+1 }, 60, 10*time.Second)
+	// Multiple rows can commit in one frame when the job workers run ahead of
+	// the frame clock, so wait for at least one streamed row rather than exact
+	// equality — a strict == before+1 spins until the wall timeout under load.
+	h.RunUntilEventually(func() bool { return e.appState.Rows.Len() >= before+1 }, 60, 10*time.Second)
+	if got := e.appState.Rows.Len(); got < before+1 {
+		t.Fatalf("tick role did not stream a row: rows = %d, want >= %d", got, before+1)
+	}
 
-	// The windowed chart re-projected the streamed row (1 seed row -> 2).
-	if got := projectedPointCount(t, h, e); got != 2 {
-		t.Fatalf("windowed line points = %d, want 2 after a streamed row", got)
+	// The windowed chart re-projected the streamed rows: one point per row in
+	// the live window (at least the last seed row plus one streamed row).
+	want := len(e.appState.VisibleRows.Get())
+	if got := projectedPointCount(t, h, e); got != want || got < 2 {
+		t.Fatalf("windowed line points = %d, want %d (>= 2 after streamed rows)", got, want)
 	}
 }

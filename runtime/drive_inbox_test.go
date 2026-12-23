@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"codeburg.org/lexbit/lurpicui/drive"
 )
@@ -146,6 +147,77 @@ func TestDriveInboxExactlyOnce(t *testing.T) {
 	}
 	if succeeded != total {
 		t.Fatalf("successful outcomes = %d, want exactly %d (one per unique request)", succeeded, total)
+	}
+}
+
+// TestDriveInboxWakeNeverStrandsCommand proves the wake published by Submit
+// stays coherent with claim: a wake-driven consumer that only calls claim
+// after receiving from wake must observe every concurrently submitted
+// command. Previously Submit published nonEmpty and wake outside inboxMu
+// while claim cleared nonEmpty after unlocking, so a command appended in
+// that window could be left in the inbox with no wake token.
+func TestDriveInboxWakeNeverStrandsCommand(t *testing.T) {
+	p := &drivePort{
+		wake:        make(chan struct{}, 1),
+		controlKeys: make(map[controlKey]int),
+	}
+	const total = 4000
+	var claimed atomic.Int64
+	stop := make(chan struct{})
+	consumerDone := make(chan struct{})
+	allClaimed := make(chan struct{})
+	go func() {
+		defer close(consumerDone)
+		claim := func() {
+			for _, cmd := range p.claim() {
+				claimed.Add(1)
+				cmd.Reply <- drive.Result{}
+			}
+		}
+		for {
+			select {
+			case <-p.wake:
+				claim()
+				if claimed.Load() == total {
+					close(allClaimed)
+					return
+				}
+			case <-stop:
+				claim()
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	const workers = 8
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < total/workers; i++ {
+				if err := p.Submit(drive.Command{Reply: make(chan drive.Result, 1)}); err != nil {
+					t.Errorf("submit: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	select {
+	case <-allClaimed:
+	case <-deadline.C:
+		close(stop)
+		<-consumerDone
+		t.Fatalf("wake-driven consumer claimed %d/%d commands; a wake was lost", claimed.Load(), total)
+	}
+	close(stop)
+	<-consumerDone
+	if got := claimed.Load(); got != total {
+		t.Fatalf("claimed = %d, want %d", got, total)
 	}
 }
 

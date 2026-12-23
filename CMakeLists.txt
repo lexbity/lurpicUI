@@ -616,7 +616,7 @@ add_custom_target(lint
 )
 
 add_custom_target(ci-gate
-  DEPENDS test-unit lint lint-drive-drift test-race-ci test-fuzz-smoke test-budget
+  DEPENDS test-unit lint lint-lurpiclint-ci lint-drive-drift test-race-ci test-fuzz-smoke test-budget
   COMMENT "Full host CI gate — same target set as build preset ci-gate (budget gates run last, in isolation)"
   VERBATIM
 )
