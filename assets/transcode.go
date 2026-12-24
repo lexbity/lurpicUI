@@ -23,8 +23,13 @@ func decodeImageHeader(data []byte) (width int32, height int32, err error) {
 			return 0, 0, fmt.Errorf("ktx2: invalid identifier byte at %d", i)
 		}
 	}
-	w := binary.LittleEndian.Uint32(data[20:24])
-	h := binary.LittleEndian.Uint32(data[24:28])
+	// Copy into a fixed-size header array so the field slices are statically
+	// bounded (gosec G602 cannot prove bounds from the len check above on
+	// every supported Go toolchain).
+	var header [ktx2HeaderLen]byte
+	copy(header[:], data)
+	w := binary.LittleEndian.Uint32(header[20:24])
+	h := binary.LittleEndian.Uint32(header[24:28])
 	if w == 0 {
 		return 0, 0, fmt.Errorf("ktx2: zero pixel width")
 	}
